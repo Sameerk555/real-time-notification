@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Real-time Issue Comments (SSE)</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica,
+          Arial, sans-serif;
+        margin: 20px;
+      }
+      .row {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      input,
+      textarea,
+      button {
+        font-size: 14px;
+        padding: 8px;
+      }
+      textarea {
+        width: 100%;
+        height: 80px;
+      }
+      .comments {
+        margin-top: 16px;
+        padding: 12px;
+        border: 1px solid #ddd;
+        border-radius: 8px;
+      }
+      .comment {
+        padding: 8px 0;
+        border-bottom: 1px solid #f0f0f0;
+      }
+      .comment:last-child {
+        border-bottom: none;
+      }
+      .status {
+        margin: 12px 0;
+        font-size: 13px;
+        color: #555;
+      }
+      .badge {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 10px;
+        background: #eee;
+        margin-left: 6px;
+        font-size: 12px;
+      }
+    </style>
+    <script
+      crossorigin
+      src="https://unpkg.com/react@18/umd/react.development.js"
+    ></script>
+    <script
+      crossorigin
+      src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"
+    ></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  </head>
+  <body>
+    <h2>Real-time Issue Comments</h2>
+    <div id="root"></div>
+
+    <script type="text/babel">
+      const { useEffect, useRef, useState } = React;
+
+      function useSSEWithBackoff(
+        urlFactory,
+        { onMessage, onOpen, onError } = {}
+      ) {
+        const [status, setStatus] = useState("idle"); // idle | connecting | open | closed
+        const [retryCount, setRetryCount] = useState(0);
+        const esRef = useRef(null);
+        const stoppedRef = useRef(false);
+
+        useEffect(() => {
+          stoppedRef.current = false;
+
+          async function connect() {
+            if (stoppedRef.current) return;
+            setStatus("connecting");
+
+            const url = urlFactory();
+            try {
+              // Optional: probe health before opening a new SSE connection
+              await fetch("/health", { cache: "no-store" });
+            } catch (_) {
+              // Health failed; we'll continue and let SSE error to trigger backoff
+            }
+
+            const es = new EventSource(url);
+            esRef.current = es;
+
+            es.onopen = (e) => {
+              setStatus("open");
+              setRetryCount(0);
+              onOpen && onOpen(e);
+            };
+            es.onmessage = (e) => {
+              onMessage && onMessage(e);
+            };
+            es.onerror = (e) => {
+              es.close();
+              setStatus("closed");
+              onError && onError(e);
+
+              if (stoppedRef.current) return;
+              const next = Math.min(30000, 1000 * Math.pow(2, retryCount));
+              const jitter = Math.random() * 250;
+              const delay = next + jitter;
+              const currentTry = retryCount + 1;
+              setRetryCount(currentTry);
+              setTimeout(connect, delay);
+            };
+          }
+
+          connect();
+
+          return () => {
+            stoppedRef.current = true;
+            if (esRef.current) {
+              esRef.current.close();
+              esRef.current = null;
+            }
+          };
+        }, [urlFactory]);
+
+        return { status, retryCount };
+      }
+
+      function App() {
+        const [issueId, setIssueId] = useState("ISSUE-123");
+        const [comments, setComments] = useState([]);
+        const [text, setText] = useState("");
+        const [author, setAuthor] = useState("alice");
+
+        // Fetch existing comments whenever issueId changes
+        useEffect(() => {
+          async function load() {
+            const res = await fetch(
+              `/api/issues/${encodeURIComponent(issueId)}/comments`,
+              { cache: "no-store" }
+            );
+            const json = await res.json();
+            setComments(json.comments || []);
+          }
+          load();
+        }, [issueId]);
+
+        const { status, retryCount } = useSSEWithBackoff(
+          () => `/api/issues/${encodeURIComponent(issueId)}/stream`,
+          {
+            onMessage: (e) => {
+              try {
+                const payload = JSON.parse(e.data);
+                if (payload?.type === "comment_added") {
+                  setComments((prev) => [...prev, payload.comment]);
+                }
+              } catch (_) {
+                // ignore malformed events
+              }
+            },
+          }
+        );
+
+        async function submitComment() {
+          if (!text.trim()) return;
+          const res = await fetch(
+            `/api/issues/${encodeURIComponent(issueId)}/comments`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ text, author }),
+            }
+          );
+          if (res.ok) {
+            setText("");
+          } else {
+            const err = await res.json().catch(() => ({}));
+            alert("Failed to post: " + (err.error || res.statusText));
+          }
+        }
+
+        return (
+          <div>
+            <div className="row">
+              <label>
+                Issue ID:
+                <input
+                  value={issueId}
+                  onChange={(e) => setIssueId(e.target.value)}
+                  placeholder="ISSUE-123"
+                />
+              </label>
+              <span className="badge">
+                SSE: {status}
+                {retryCount ? ` (retry ${retryCount})` : ""}
+              </span>
+              <a href="/health" target="_blank" rel="noreferrer">
+                /health
+              </a>
+            </div>
+
+            <div style={{ marginTop: 16 }}>
+              <label>
+                Your name:
+                <input
+                  value={author}
+                  onChange={(e) => setAuthor(e.target.value)}
+                  placeholder="name"
+                />
+              </label>
+            </div>
+
+            <div style={{ marginTop: 16 }}>
+              <textarea
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                placeholder="Write a comment..."
+              />
+              <div className="row">
+                <button onClick={submitComment}>Post Comment</button>
+              </div>
+            </div>
+
+            <div className="comments">
+              <strong>Comments for {issueId}</strong>
+              {comments.length === 0 ? (
+                <div className="comment">No comments yet.</div>
+              ) : (
+                comments.map((c) => (
+                  <div key={c.id} className="comment">
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <span>@{c.author}</span>
+                      <span style={{ color: "#888" }}>
+                        {new Date(c.createdAt).toLocaleTimeString()}
+                      </span>
+                    </div>
+                    <div>{c.text}</div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        );
+      }
+
+      const root = ReactDOM.createRoot(document.getElementById("root"));
+      root.render(<App />);
+    </script>
+  </body>
+</html>
